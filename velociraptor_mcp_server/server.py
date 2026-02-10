@@ -637,95 +637,118 @@ class VelociraptorMCPServer:
                                 )
                                 logger.info("Flow status for %s: %s", artifact_with_source, status)
 
-                                if status == "FINISHED":
-                                    # Get the results for this artifact/source
-                                    results = client.get_flow_results(
+                                # Check if the flow is complete
+                                if status == "COMPLETE":
+                                    # Get the results
+                                    results = client.get_collection_results(
                                         args.client_id,
                                         args.flow_id,
                                         artifact_with_source,
                                         args.fields,
                                     )
-                                    all_results[artifact_with_source] = results
-                                    logger.info(
-                                        "Got results for %s: %d records",
-                                        artifact_with_source,
-                                        len(results) if results else 0,
-                                    )
+
+                                    if results:
+                                        all_results[artifact_with_source] = results
+                                        logger.info(
+                                            "Got results for %s: %d rows",
+                                            artifact_with_source,
+                                            len(results),
+                                        )
+                                    else:
+                                        # No results yet, mark as incomplete
+                                        all_finished = False
+                                        incomplete_sources.append(artifact_with_source)
+                                elif status == "RUNNING":
+                                    all_finished = False
+                                    incomplete_sources.append(artifact_with_source)
+                                elif status == "FAILED":
+                                    # Flow failed, record the error
+                                    all_results[artifact_with_source] = {
+                                        "error": "Flow failed",
+                                    }
+                                    logger.error("Flow failed for %s", artifact_with_source)
                                 else:
+                                    # Unknown status, mark as incomplete
                                     all_finished = False
                                     incomplete_sources.append(artifact_with_source)
 
-                        # If all artifacts/sources are finished, return the results
-                        if all_finished:
-                            return self._format_collection_results(
-                                args,
-                                artifacts_to_check,
-                                all_results,
-                                incomplete_sources=[],
-                            )
+                        # If all sources are finished or have results, break
+                        if all_finished or len(incomplete_sources) == 0:
+                            break
 
-                        # If this is the last attempt and we have some results, return partial results
-                        if attempt == args.max_retries - 1 and all_results:
-                            logger.info(
-                                "Max retries reached, returning partial results. Incomplete sources: %s",
-                                incomplete_sources,
-                            )
-                            return self._format_collection_results(
-                                args,
-                                artifacts_to_check,
-                                all_results,
-                                incomplete_sources,
-                            )
-
-                        # If not all finished and not the last attempt, wait before retrying
+                        # Wait before retrying
                         if attempt < args.max_retries - 1:
                             logger.info(
-                                "Some artifacts not finished, waiting %d seconds before retry",
+                                "Waiting %d seconds before retry...",
                                 args.retry_delay,
                             )
                             await asyncio.sleep(args.retry_delay)
 
-                    # If we've exhausted retries and have no results
-                    if all_results:
-                        # This shouldn't happen due to the check above, but just in case
-                        return self._format_collection_results(
-                            args,
-                            artifacts_to_check,
-                            all_results,
-                            incomplete_sources,
-                        )
-                    else:
-                        return [
-                            {
-                                "type": "text",
-                                "text": f"Collection results not available after {args.max_retries} retries. "
-                                f"Flow {args.flow_id} may still be running or may have failed. "
-                                f"Try again later or check the Velociraptor UI for flow status. "
-                                f"Checked artifacts: {artifacts_to_check}",
-                            },
-                        ]
+                    # Prepare the response
+                    response_data = {}
 
+                    if len(all_results) > 0:
+                        # We have some results
+                        response_data["flow_id"] = args.flow_id
+                        response_data["artifact"] = args.artifact
+                        response_data["status"] = (
+                            "PARTIAL" if len(incomplete_sources) > 0 else "COMPLETE"
+                        )
+                        response_data["results"] = all_results
+
+                        if len(incomplete_sources) > 0:
+                            response_data["incomplete_sources"] = incomplete_sources
+                            response_data["message"] = (
+                                f"Partial results: {len(incomplete_sources)} source(s) still running"
+                            )
+                    else:
+                        # No results after all retries
+                        response_data["flow_id"] = args.flow_id
+                        response_data["artifact"] = args.artifact
+                        response_data["status"] = "TIMEOUT"
+                        response_data["message"] = (
+                            f"No results after {args.max_retries} retries. "
+                            f"Sources still running: {incomplete_sources}"
+                        )
+
+                    # Format the response
+                    response_text = json.dumps(response_data, indent=2)
+
+                    return [
+                        {
+                            "type": "text",
+                            "text": self._safe_truncate(response_text),
+                        },
+                    ]
                 except Exception as e:
                     logger.error("Failed to get collection results: %s", e)
-                    return [{"type": "text", "text": f"Error getting collection results: {str(e)}"}]
+                    return [
+                        {
+                            "type": "text",
+                            "text": f"Error getting collection results: {str(e)}",
+                        }
+                    ]
 
         if "CollectArtifactDetailsTool" not in self.config.server.disabled_tools:
 
             @self.app.tool(
                 name="CollectArtifactDetailsTool",
-                description="Get detailed information about a specific Velociraptor artifact including its description, parameters, and source code. This tool helps you understand what an artifact does and what parameters it requires before collection.",
+                description="Get detailed information about a specific Velociraptor artifact. This tool retrieves comprehensive details including description, parameters, source code/VQL, parameter types, and default values. Useful for understanding artifacts before collection or debugging issues.",
             )
             async def collect_artifact_details_tool(args: CollectArtifactDetailsArgs):
                 """Get detailed information about a specific Velociraptor artifact.
 
                 This tool retrieves comprehensive details about a specific artifact including:
-                - Full description of what the artifact does
-                - All available parameters and their descriptions
-                - Source code/VQL that defines the artifact
-                - Parameter types and default values
+                - Description
+                - Parameters (with types, descriptions, defaults)
+                - Source code/VQL
+                - Resource requirements
 
-                This is useful for understanding an artifact before collecting it, or for
-                debugging collection issues.
+                This is useful for:
+                - Understanding artifacts before collection
+                - Debugging collection issues
+                - Verifying parameter requirements
+                - Examining artifact implementation
 
                 Args:
                     args: An object containing:
@@ -737,7 +760,7 @@ class VelociraptorMCPServer:
                     {"args": {"artifact_name": "Windows.NTFS.MFT"}}
 
                 Returns:
-                    JSON object with detailed artifact information including description, parameters, and source.
+                    JSON object with complete artifact details including description, parameters, and source code.
                 """
                 try:
                     client = self._get_client()
@@ -746,11 +769,10 @@ class VelociraptorMCPServer:
                     if client.stub is None:
                         await client.authenticate()
 
-                    # Execute the VQL query to get artifact details
-                    vql = f"SELECT name,description,parameters,sources.name as source_names FROM artifact_definitions() WHERE name = '{args.artifact_name}'"
-                    results = client.run_vql_query(vql)
+                    # Get artifact details
+                    artifact_details = client.get_artifact_details(args.artifact_name)
 
-                    if not results:
+                    if not artifact_details:
                         return [
                             {
                                 "type": "text",
@@ -758,145 +780,35 @@ class VelociraptorMCPServer:
                             },
                         ]
 
-                    # Get the first (and should be only) result
-                    artifact_details = results[0]
-
-                    # Get source names - this is already a list of strings
-                    source_names = artifact_details.get("source_names", [])
-
-                    # Format the response for better readability
-                    formatted_details = {
-                        "name": artifact_details.get("name", ""),
-                        "description": artifact_details.get("description", ""),
-                        "parameters": artifact_details.get("parameters", []),
-                        "source_names": source_names,
-                        "source_count": len(source_names) if source_names else 0,
-                    }
-
-                    response_text = json.dumps(formatted_details, indent=2)
+                    # Format the response
+                    response_text = json.dumps(artifact_details, indent=2)
 
                     return [
                         {
                             "type": "text",
-                            "text": f"Artifact details for '{args.artifact_name}':\n{response_text}",
+                            "text": self._safe_truncate(response_text),
                         },
                     ]
-
                 except Exception as e:
                     logger.error("Failed to get artifact details: %s", e)
                     return [{"type": "text", "text": f"Error getting artifact details: {str(e)}"}]
 
-    def _safe_truncate(self, text: str, max_length: int = 32000) -> str:
-        """Truncate text to avoid overwhelming the client."""
-        if len(text) <= max_length:
-            return text
-        return text[:max_length] + f"\n\n[... truncated {len(text) - max_length} characters ...]"
-
-    def _format_collection_results(self, args, artifacts_to_check, all_results, incomplete_sources):
-        """Format collection results with support for partial results."""
-        if not all_results:
-            return [
-                {
-                    "type": "text",
-                    "text": f"Flow {args.flow_id} completed but no results were found for artifact {args.artifact}",
-                },
-            ]
-
-        # Determine if we have partial results
-        has_incomplete_sources = bool(incomplete_sources)
-
-        if len(artifacts_to_check) == 1:
-            # Single artifact/source
-            artifact_name = artifacts_to_check[0]
-            results = all_results.get(artifact_name, [])
-            response_text = json.dumps(results, indent=2)
-
-            status_msg = ""
-            if has_incomplete_sources:
-                status_msg = f"\n\n⚠️  WARNING: This collection timed out. Some sources may still be running: {', '.join(incomplete_sources)}"
-
-            return [
-                {
-                    "type": "text",
-                    "text": f"Collection results for flow {args.flow_id} (artifact: {artifact_name}):\n{self._safe_truncate(response_text)}{status_msg}",
-                },
-            ]
-        else:
-            # Multiple sources - combine results
-            completed_count = len(all_results)
-            total_count = len(artifacts_to_check)
-
-            combined_response = {
-                "flow_id": args.flow_id,
-                "artifact": args.artifact,
-                "sources": all_results,
-                "total_records": sum(
-                    len(results) if results else 0 for results in all_results.values()
-                ),
-                "completed_sources": completed_count,
-                "total_sources": total_count,
-            }
-
-            if has_incomplete_sources:
-                combined_response["incomplete_sources"] = incomplete_sources
-                combined_response["status"] = "partial_results"
-            else:
-                combined_response["status"] = "complete"
-
-            response_text = json.dumps(combined_response, indent=2)
-
-            status_msg = ""
-            if has_incomplete_sources:
-                status_msg = (
-                    f"\n\n⚠️  WARNING: Partial results returned after timeout. "
-                    f"Completed {completed_count}/{total_count} sources. "
-                    f"Incomplete sources: {', '.join(incomplete_sources)}. "
-                    f"You may want to check these sources later or increase retry settings."
-                )
-
-            collection_type = (
-                "with partial results" if has_incomplete_sources else "with multiple sources"
-            )
-            return [
-                {
-                    "type": "text",
-                    "text": f"Collection results for flow {args.flow_id} (artifact: {args.artifact} {collection_type}):\n{self._safe_truncate(response_text)}{status_msg}",
-                },
-            ]
-
-    def _normalize_args(self, raw_args, model_class):
-        """Normalize arguments to handle both direct and wrapped formats."""
-        if isinstance(raw_args, dict):
-            # If it has an 'args' key, use that
-            if "args" in raw_args:
-                return model_class(**raw_args["args"])
-            # Otherwise, assume the dict itself contains the arguments
-            else:
-                return model_class(**raw_args)
-        # If it's already a model instance, return as-is
-        elif hasattr(raw_args, "__dict__"):
-            return raw_args
-        else:
-            # Fallback to empty model
-            return model_class()
+    def _safe_truncate(self, text: str, max_length: int = 5000) -> str:
+        """Safely truncate text to avoid output overflow."""
+        if len(text) > max_length:
+            return text[:max_length] + f"... (truncated, total length: {len(text)})"
+        return text
 
     def start(self, host: str = None, port: int = None) -> None:
-        """Start the MCP server."""
-        import uvicorn
-
+        """Start the MCP server using stdio transport."""
         host = host or self.config.server.host
         port = port or self.config.server.port
 
-        logger.info("Starting Velociraptor MCP Server on %s:%d", host, port)
+        logger.info("Starting Velociraptor MCP Server on stdio")
         logger.info("SSL Verify: %s", self.config.velociraptor.ssl_verify)
 
-        # Start server with SSE transport
-        uvicorn.run(
-            self.app.sse_app,
-            host=host,
-            port=port,
-            log_level=self.config.server.log_level.lower(),
-        )
+        # Run the FastMCP server with stdio transport
+        self.app.run()
 
     async def close(self) -> None:
         """Close the server and cleanup resources."""

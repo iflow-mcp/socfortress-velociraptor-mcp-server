@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "velociraptor-mcp-server"
+name = "iflow-mcp_socfortress-velociraptor-mcp-server"
 version = "0.1.0"
 description = "Model Context Protocol server for Velociraptor DFIR integration"
 readme = "README.md"
@@ -60,7 +60,7 @@ Documentation = "https://github.com/socfortress/velociraptor-mcp-server#readme"
 Issues = "https://github.com/socfortress/velociraptor-mcp-server/issues"
 
 [project.scripts]
-velociraptor-mcp-server = "velociraptor_mcp_server.__main__:main"
+iflow-mcp_socfortress-velociraptor-mcp-server = "velociraptor_mcp_server.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -72,7 +72,7 @@ velociraptor_mcp_server = ["py.typed"]
 [tool.black]
 line-length = 100
 target-version = ['py38']
-include = '\.pyi?$'
+include = '\\.pyi?$'
 extend-exclude = '''
 /(
   # directories
